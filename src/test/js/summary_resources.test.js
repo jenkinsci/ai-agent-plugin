@@ -16,6 +16,7 @@ global.window = window;
 const {
   appendDelta,
   buildApprovalUrl,
+  initLiveView,
   isSafeUrl,
   renderEvent,
   sanitizeHtml
@@ -189,5 +190,174 @@ test('unpacked Marked bundle renders GFM and sanitizes unsafe links', function (
     assert.match(assistant.innerHTML, /<strong>done<\/strong>/);
   } finally {
     delete window.marked;
+  }
+});
+
+function createLiveCardDom() {
+  const card = document.createElement('div');
+  card.className = 'ai-invocation-card';
+  card.innerHTML = [
+    '<div class="ai-invocation-details">',
+    '  <div class="ai-invocation-summary">',
+    '    <button type="button" class="ai-invocation-title">Invocation #1</button>',
+    '    <span class="ai-invocation-summary-meta">',
+    '      <span class="ai-agent-summary-exit-badge"></span>',
+    '    </span>',
+    '  </div>',
+    '  <div class="ai-conv"',
+    '       data-ai-agent-root="true"',
+    '       data-live="true"',
+    '       data-progressive-events-url="ai-agent/progressiveEvents?invocation=1"',
+    '       data-approve-url="ai-agent/approve?invocation=1"',
+    '       data-deny-url="ai-agent/deny?invocation=1">',
+    '    <div class="ai-conv-meta">',
+    '      <span class="ai-agent-completed-badge"></span>',
+    '      <span class="ai-meta-badge ai-agent-live-badge"><strong>Live:</strong> yes</span>',
+    '      <span class="ai-agent-exit-badge"></span>',
+    '    </div>',
+    '    <div class="ai-agent-live-banner">',
+    '      <div class="ai-live"><span class="spinner"></span><span class="ai-agent-live-text">Build is running - conversation streams automatically.</span></div>',
+    '    </div>',
+    '    <div class="ai-agent-approvals-container"></div>',
+    '    <div class="ai-conv-stream ai-agent-events-container"></div>',
+    '    <div class="ai-agent-empty ai-conv-empty">Waiting for conversation events...</div>',
+    '    <div class="ai-agent-stats-container"></div>',
+    '  </div>',
+    '</div>'
+  ].join('');
+  return card;
+}
+
+test('initLiveView updates live, completed, and exit badges when build completes', async function () {
+  assert.equal(typeof initLiveView, 'function');
+  const card = createLiveCardDom();
+  const root = card.querySelector('[data-ai-agent-root="true"]');
+  const originalFetch = global.fetch;
+  const originalSetTimeout = window.setTimeout;
+  const scheduled = [];
+  let callIndex = 0;
+
+  window.setTimeout = function (fn, delay) {
+    scheduled.push({ fn: fn, delay: delay });
+    return scheduled.length;
+  };
+  global.fetch = async function () {
+    callIndex += 1;
+    if (callIndex === 1) {
+      return {
+        ok: true,
+        status: 200,
+        json: async function () {
+          return {
+            events: [{ category: 'assistant', label: 'Assistant', content: 'Working', delta: false }],
+            nextStart: 1,
+            live: true,
+            exitCode: null,
+            pendingApprovals: []
+          };
+        }
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async function () {
+        return {
+          events: [{ category: 'assistant', label: 'Assistant', content: ' done', delta: true }],
+          nextStart: 2,
+          live: false,
+          exitCode: 0,
+          completedAt: 'Mon Dec 21 19:50:00 UTC 2026',
+          pendingApprovals: [],
+          usageStats: {
+            inputTokens: 1200,
+            outputTokens: 350,
+            costDisplay: '$0.05',
+            durationDisplay: '2.4s'
+          }
+        };
+      }
+    };
+  };
+
+  try {
+    await initLiveView(root);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].delay, 2000);
+    await scheduled[0].fn();
+
+    assert.equal(scheduled.length, 1, 'Polling should stop after completion');
+    assert.equal(root.querySelector('.ai-agent-live-banner').hidden, true);
+    assert.equal(root.querySelector('.ai-agent-live-badge').textContent, 'Live: no');
+    assert.match(
+      root.querySelector('.ai-agent-completed-badge').textContent,
+      /Completed:\s*Mon Dec 21 19:50:00 UTC 2026/
+    );
+    assert.equal(root.querySelector('.ai-agent-exit-badge').textContent, 'Exit: 0');
+    assert.equal(card.querySelector('.ai-agent-summary-exit-badge').textContent, 'Exit: 0');
+    assert.equal(root.querySelector('.ai-msg-content-assistant').textContent, 'Working done');
+    assert.match(root.querySelector('.ai-agent-stats-container').textContent, /1,200 tokens/);
+  } finally {
+    global.fetch = originalFetch;
+    window.setTimeout = originalSetTimeout;
+  }
+});
+
+test('initLiveView stops immediately on permanent HTTP error status', async function () {
+  assert.equal(typeof initLiveView, 'function');
+  const card = createLiveCardDom();
+  const root = card.querySelector('[data-ai-agent-root="true"]');
+  const originalFetch = global.fetch;
+  const originalSetTimeout = window.setTimeout;
+  const scheduled = [];
+
+  window.setTimeout = function (fn, delay) {
+    scheduled.push({ fn: fn, delay: delay });
+    return scheduled.length;
+  };
+  global.fetch = async function () {
+    return { ok: false, status: 403, statusText: 'Forbidden' };
+  };
+
+  try {
+    await initLiveView(root);
+    assert.equal(scheduled.length, 0, 'Polling must stop immediately on 403');
+    assert.equal(root.querySelector('.ai-agent-live-badge').textContent, 'Live: no');
+    assert.equal(root.querySelector('.spinner').hidden, true);
+    assert.match(root.querySelector('.ai-agent-live-banner').textContent, /Live updates paused/);
+  } finally {
+    global.fetch = originalFetch;
+    window.setTimeout = originalSetTimeout;
+  }
+});
+
+test('initLiveView backs off and stops after repeated transient failures', async function () {
+  assert.equal(typeof initLiveView, 'function');
+  const card = createLiveCardDom();
+  const root = card.querySelector('[data-ai-agent-root="true"]');
+  const originalFetch = global.fetch;
+  const originalSetTimeout = window.setTimeout;
+  const scheduled = [];
+
+  window.setTimeout = function (fn, delay) {
+    scheduled.push({ fn: fn, delay: delay });
+    return scheduled.length;
+  };
+  global.fetch = async function () {
+    throw new Error('network down');
+  };
+
+  try {
+    await initLiveView(root);
+    while (scheduled.length > 0) {
+      const next = scheduled.shift();
+      await next.fn();
+    }
+    assert.equal(root.querySelector('.ai-agent-live-badge').textContent, 'Live: no');
+    assert.equal(root.querySelector('.spinner').hidden, true);
+    assert.match(root.querySelector('.ai-agent-live-banner').textContent, /Live updates paused/);
+  } finally {
+    global.fetch = originalFetch;
+    window.setTimeout = originalSetTimeout;
   }
 });

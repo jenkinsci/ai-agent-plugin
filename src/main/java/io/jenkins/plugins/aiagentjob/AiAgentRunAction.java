@@ -528,7 +528,7 @@ public class AiAgentRunAction implements Action, RunAction2 {
 
         File raw = getRawLogFile(invocationId);
         List<AiAgentLogParser.EventView> newEvents = new ArrayList<>();
-        AiAgentLogParser.ParseState parseState = new AiAgentLogParser.ParseState();
+        AiAgentLogParser.EventStreamState streamState = new AiAgentLogParser.EventStreamState();
         long lineCount = 0;
 
         if (raw != null && raw.exists()) {
@@ -540,11 +540,8 @@ public class AiAgentRunAction implements Action, RunAction2 {
                     lineCount++;
                     for (AiAgentLogParser.ParsedLine parsedLine :
                             AiAgentLogParser.parseLines(lineCount, line, format)) {
-                        if (!parseState.shouldEmit(parsedLine) || lineCount <= startLine) {
-                            continue;
-                        }
-                        AiAgentLogParser.EventView ev = parsedLine.toEventView();
-                        if (!ev.isEmpty()) {
+                        AiAgentLogParser.EventView ev = streamState.accept(parsedLine, true);
+                        if (ev != null && lineCount > startLine) {
                             newEvents.add(ev);
                         }
                     }
@@ -567,11 +564,23 @@ public class AiAgentRunAction implements Action, RunAction2 {
             eventsJson.add(obj);
         }
 
+        boolean live;
+        Integer exitCode;
+        String completedAt;
+        synchronized (stateLock) {
+            live = isInvocationLive(invocationId);
+            exitCode = getInvocationExitCode(invocationId);
+            completedAt = live ? "" : getInvocationCompletedAt(invocationId);
+        }
+
         JSONObject result = new JSONObject();
         result.put("events", eventsJson);
         result.put("nextStart", lineCount);
-        result.put("live", isInvocationLive(invocationId));
-        result.put("exitCode", getInvocationExitCode(invocationId));
+        result.put("live", live);
+        result.put("exitCode", exitCode);
+        if (!live && !completedAt.isEmpty()) {
+            result.put("completedAt", completedAt);
+        }
         result.put("invocation", invocationId);
 
         JSONArray approvalsJson = new JSONArray();
@@ -586,7 +595,7 @@ public class AiAgentRunAction implements Action, RunAction2 {
         result.put("pendingApprovals", approvalsJson);
         addCrumb(result, request);
 
-        if (!isInvocationLive(invocationId)) {
+        if (!live) {
             AgentUsageStats stats = getUsageStats(invocationId);
             if (stats.hasData()) {
                 JSONObject statsJson = new JSONObject();

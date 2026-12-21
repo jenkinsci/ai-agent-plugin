@@ -1362,4 +1362,34 @@ class AiAgentLogParserTest {
         assertNotNull(result, "Should have result event");
         assertEquals("Completely different result.", result.getContent());
     }
+
+    @Test
+    void eventStreamState_suppressesDuplicateResultAcrossDeltaChunksWithoutMutatingChunks() {
+        List<String> lines =
+                List.of(
+                        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\","
+                                + "\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}}",
+                        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\","
+                                + "\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}}",
+                        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,"
+                                + "\"duration_ms\":500,\"result\":\"Hello world\"}");
+        AiAgentLogParser.EventStreamState state = new AiAgentLogParser.EventStreamState();
+        java.util.List<AiAgentLogParser.EventView> emitted = new java.util.ArrayList<>();
+        for (int i = 0; i < lines.size(); i++) {
+            for (AiAgentLogParser.ParsedLine parsedLine :
+                    AiAgentLogParser.parseLines(
+                            i + 1L, lines.get(i), ClaudeCodeLogFormat.INSTANCE)) {
+                AiAgentLogParser.EventView ev = state.accept(parsedLine, true);
+                if (ev != null) {
+                    emitted.add(ev);
+                }
+            }
+        }
+
+        assertEquals(2, emitted.size());
+        assertEquals("Hello ", emitted.get(0).getContent());
+        assertEquals("world", emitted.get(1).getContent());
+        assertTrue(emitted.get(0).isDelta());
+        assertTrue(emitted.get(1).isDelta());
+    }
 }

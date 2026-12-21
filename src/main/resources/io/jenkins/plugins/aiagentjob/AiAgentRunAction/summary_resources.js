@@ -415,8 +415,40 @@
     container.appendChild(badge);
   }
 
+  function updateLiveBadge(badge, live) {
+    if (!badge) {
+      return;
+    }
+    badge.innerHTML = '';
+    const strong = document.createElement('strong');
+    strong.textContent = 'Live:';
+    badge.appendChild(strong);
+    badge.appendChild(document.createTextNode(live ? ' yes' : ' no'));
+  }
+
+  function updateCompletedBadge(container, completedAt) {
+    if (!container) {
+      return;
+    }
+    container.innerHTML = '';
+    if (!completedAt) {
+      return;
+    }
+    const badge = document.createElement('span');
+    badge.className = 'ai-meta-badge';
+    const strong = document.createElement('strong');
+    strong.textContent = 'Completed:';
+    badge.appendChild(strong);
+    badge.appendChild(document.createTextNode(' ' + completedAt));
+    container.appendChild(badge);
+  }
+
   function withStart(url, start) {
     return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'start=' + start;
+  }
+
+  function isNonRetryableStatus(status) {
+    return status === 401 || status === 403 || status === 404;
   }
 
   function initLiveView(root) {
@@ -428,19 +460,43 @@
     const liveBanner = root.querySelector('.ai-agent-live-banner');
     const approvalsContainer = root.querySelector('.ai-agent-approvals-container');
     const exitBadge = root.querySelector('.ai-agent-exit-badge');
+    const liveBadge = root.querySelector('.ai-agent-live-badge');
+    const completedBadge = root.querySelector('.ai-agent-completed-badge');
+    const card = typeof root.closest === 'function' ? root.closest('.ai-invocation-card') : null;
+    const summaryExitBadge = card ? card.querySelector('.ai-agent-summary-exit-badge') : null;
     const statsContainer = root.querySelector('.ai-agent-stats-container');
     let nextStart = 0;
     let isLive = true;
     let eventCount = 0;
+    let consecutiveFailures = 0;
     let crumbRequestField = '';
     let crumbValue = '';
-    const pollInterval = 2000;
+    const basePollInterval = 2000;
+    const maxPollInterval = 30000;
+    const maxConsecutiveFailures = 5;
+
+    function pauseLiveUpdates() {
+      isLive = false;
+      updateLiveBadge(liveBadge, false);
+      if (liveBanner) {
+        const spinner = liveBanner.querySelector('.spinner');
+        if (spinner) {
+          spinner.hidden = true;
+        }
+        const liveText = liveBanner.querySelector('.ai-agent-live-text');
+        const message = 'Live updates paused after connection errors. Refresh the page to retry.';
+        if (liveText) {
+          liveText.textContent = message;
+        } else {
+          liveBanner.textContent = message;
+        }
+      }
+    }
 
     function schedulePoll() {
       if (isLive) {
-        window.setTimeout(poll, pollInterval);
-      } else if (liveBanner) {
-        liveBanner.hidden = true;
+        const delay = Math.min(maxPollInterval, basePollInterval * Math.pow(2, consecutiveFailures));
+        window.setTimeout(poll, delay);
       }
     }
 
@@ -451,8 +507,17 @@
           headers: { Accept: 'application/json' }
         });
         if (!response.ok) {
+          if (isNonRetryableStatus(response.status)) {
+            pauseLiveUpdates();
+          } else {
+            consecutiveFailures++;
+            if (consecutiveFailures >= maxConsecutiveFailures) {
+              pauseLiveUpdates();
+            }
+          }
           return;
         }
+        consecutiveFailures = 0;
         const data = await response.json();
         const events = data.events || [];
         const shouldScroll =
@@ -477,8 +542,8 @@
             container.scrollTop = container.scrollHeight;
           }
         }
-        nextStart = data.nextStart || nextStart;
-        isLive = data.live;
+        nextStart = typeof data.nextStart === 'number' ? data.nextStart : nextStart;
+        isLive = Boolean(data.live);
         if (data.crumbRequestField && data.crumb) {
           crumbRequestField = data.crumbRequestField;
           crumbValue = data.crumb;
@@ -492,6 +557,10 @@
         if (liveBanner) {
           liveBanner.hidden = !isLive;
         }
+        updateLiveBadge(liveBadge, isLive);
+        if (!isLive && data.completedAt) {
+          updateCompletedBadge(completedBadge, data.completedAt);
+        }
         renderApprovals(
           approvalsContainer,
           approveUrl,
@@ -501,16 +570,21 @@
           crumbValue
         );
         updateExitBadge(exitBadge, data.exitCode);
+        updateExitBadge(summaryExitBadge, data.exitCode);
         if (data.usageStats) {
           renderStats(statsContainer, data.usageStats);
         }
       } catch (ignored) {
+        consecutiveFailures++;
+        if (consecutiveFailures >= maxConsecutiveFailures) {
+          pauseLiveUpdates();
+        }
       } finally {
         schedulePoll();
       }
     }
 
-    poll();
+    return poll();
   }
 
   function init() {
@@ -542,6 +616,7 @@
     module.exports = {
       appendDelta: appendDelta,
       buildApprovalUrl: buildApprovalUrl,
+      initLiveView: initLiveView,
       isSafeUrl: isSafeUrl,
       renderEvent: renderEvent,
       sanitizeHtml: sanitizeHtml

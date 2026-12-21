@@ -38,18 +38,22 @@
               <span class="ai-meta-badge"><strong>Model:</strong> ${it.getInvocationModel(selectedId)}</span>
             </j:if>
             <span class="ai-meta-badge"><strong>Started:</strong> ${it.getInvocationStartedAt(selectedId)}</span>
-            <j:if test="${it.getInvocationCompletedAt(selectedId) != ''}">
-              <span class="ai-meta-badge"><strong>Completed:</strong> ${it.getInvocationCompletedAt(selectedId)}</span>
-            </j:if>
+            <span class="ai-agent-completed-badge">
+              <j:if test="${it.getInvocationCompletedAt(selectedId) != ''}">
+                <span class="ai-meta-badge"><strong>Completed:</strong> ${it.getInvocationCompletedAt(selectedId)}</span>
+              </j:if>
+            </span>
             <j:if test="${it.getInvocationYoloMode(selectedId)}">
               <span class="ai-meta-badge ai-meta-badge-yolo">YOLO</span>
             </j:if>
             <j:if test="${it.getInvocationApprovalsEnabled(selectedId)}">
               <span class="ai-meta-badge ai-meta-badge-approvals">Approvals</span>
             </j:if>
-            <j:if test="${it.getInvocationExitCode(selectedId) != null}">
-              <span class="ai-meta-badge ai-meta-badge-exit-${it.getInvocationExitCode(selectedId) == 0 ? 'success' : 'failure'}">Exit: ${it.getInvocationExitCode(selectedId)}</span>
-            </j:if>
+            <span class="ai-agent-exit-badge">
+              <j:if test="${it.getInvocationExitCode(selectedId) != null}">
+                <span class="ai-meta-badge ai-meta-badge-exit-${it.getInvocationExitCode(selectedId) == 0 ? 'success' : 'failure'}">Exit: ${it.getInvocationExitCode(selectedId)}</span>
+              </j:if>
+            </span>
           </div>
 
           <j:if test="${it.getInvocationPrompt(selectedId) != ''}">
@@ -63,7 +67,7 @@
             <div class="ai-agent-live-banner">
               <div class="ai-live">
                 <span class="spinner"></span>
-                Build is running - conversation streams automatically.
+                <span class="ai-agent-live-text">Build is running - conversation streams automatically.</span>
               </div>
             </div>
             <div class="ai-agent-approvals-container"></div>

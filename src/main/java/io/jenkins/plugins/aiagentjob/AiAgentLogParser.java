@@ -52,8 +52,7 @@ public final class AiAgentLogParser {
             return Collections.emptyList();
         }
         List<EventView> events = new ArrayList<>();
-        EventView lastAssistantEvent = null;
-        ParseState parseState = new ParseState();
+        EventStreamState streamState = new EventStreamState();
         try (BufferedReader reader =
                 Files.newBufferedReader(rawLogFile.toPath(), StandardCharsets.UTF_8)) {
             String line;
@@ -61,52 +60,62 @@ public final class AiAgentLogParser {
             while ((line = reader.readLine()) != null) {
                 idx++;
                 for (ParsedLine parsedLine : parseLines(idx, line, format)) {
-                    if (!parseState.shouldEmit(parsedLine)) continue;
-                    EventView ev = parsedLine.toEventView();
-                    if (ev.isEmpty()) continue;
-
-                    if (mergeDelta(events, ev)) {
-                        if ("assistant".equals(ev.getCategory())) {
-                            lastAssistantEvent = events.get(events.size() - 1);
-                        }
-                        continue;
+                    EventView ev = streamState.accept(parsedLine, false);
+                    if (ev != null) {
+                        events.add(ev);
                     }
-
-                    if ("assistant".equals(ev.getCategory()) && !ev.getContent().isEmpty()) {
-                        lastAssistantEvent = ev;
-                    }
-
-                    if ("result".equals(ev.getCategory())
-                            && !ev.getContent().isEmpty()
-                            && lastAssistantEvent != null
-                            && ev.getContent().contains(lastAssistantEvent.getContent())) {
-                        continue;
-                    }
-
-                    events.add(ev);
                 }
             }
         }
         return events;
     }
 
-    private static boolean mergeDelta(List<EventView> events, EventView ev) {
-        if (!ev.isDelta() || ev.getContent().isEmpty()) {
-            return false;
-        }
-        if (!"assistant".equals(ev.getCategory()) && !"thinking".equals(ev.getCategory())) {
-            return false;
-        }
-        if (events.isEmpty()) {
-            return false;
-        }
-        EventView previous = events.get(events.size() - 1);
-        if (!ev.getCategory().equals(previous.getCategory())) {
-            return false;
+    static final class EventStreamState {
+        private final ParseState parseState = new ParseState();
+        private String lastCategory;
+        private EventView lastEvent;
+        private StringBuilder lastAssistantContent;
+
+        EventView accept(ParsedLine parsedLine, boolean emitMergedDeltas) {
+            if (!parseState.shouldEmit(parsedLine)) {
+                return null;
+            }
+            EventView ev = parsedLine.toEventView();
+            if (ev.isEmpty()) {
+                return null;
+            }
+            if (canMergeDelta(ev)) {
+                if (!emitMergedDeltas) {
+                    lastEvent.appendDelta(ev);
+                }
+                if ("assistant".equals(ev.getCategory())) {
+                    if (lastAssistantContent == null) {
+                        lastAssistantContent = new StringBuilder();
+                    }
+                    lastAssistantContent.append(ev.getContent());
+                }
+                return emitMergedDeltas ? ev : null;
+            }
+            if ("assistant".equals(ev.getCategory()) && !ev.getContent().isEmpty()) {
+                lastAssistantContent = new StringBuilder(ev.getContent());
+            }
+            if ("result".equals(ev.getCategory())
+                    && !ev.getContent().isEmpty()
+                    && lastAssistantContent != null
+                    && ev.getContent().contains(lastAssistantContent.toString())) {
+                return null;
+            }
+            lastCategory = ev.getCategory();
+            lastEvent = emitMergedDeltas ? null : ev;
+            return ev;
         }
 
-        previous.appendDelta(ev);
-        return true;
+        private boolean canMergeDelta(EventView ev) {
+            return ev.isDelta()
+                    && !ev.getContent().isEmpty()
+                    && ("assistant".equals(ev.getCategory()) || "thinking".equals(ev.getCategory()))
+                    && ev.getCategory().equals(lastCategory);
+        }
     }
 
     public static ParsedLine parseLine(long lineNumber, String line) {

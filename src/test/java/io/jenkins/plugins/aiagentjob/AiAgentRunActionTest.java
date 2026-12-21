@@ -6,9 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import hudson.Launcher;
+import hudson.model.AbstractBuild;
+import hudson.model.BuildListener;
 import hudson.model.FreeStyleBuild;
 import hudson.model.FreeStyleProject;
+import hudson.model.queue.QueueTaskFuture;
 import hudson.security.csrf.DefaultCrumbIssuer;
+import hudson.tasks.Builder;
 
 import io.jenkins.plugins.aiagentjob.claudecode.ClaudeCodeAgentHandler;
 import io.jenkins.plugins.aiagentjob.codex.CodexAgentHandler;
@@ -32,6 +37,8 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 /** Tests for {@link AiAgentRunAction} metadata, getters, and progressive event API. */
 @WithJenkins
@@ -416,6 +423,199 @@ class AiAgentRunActionTest {
                 markedUrl.getPath().startsWith(jenkins.getURL().getPath()),
                 "Marked bundle URL should preserve the Jenkins context path");
         assertEquals(200, wc.getPage(markedUrl).getWebResponse().getStatusCode());
+    }
+
+    @Test
+    void progressiveEvents_deduplicatesResultRepeatingStreamedAssistantAcrossPolls(
+            JenkinsRule jenkins) throws Exception {
+        FreeStyleProject project = jenkins.createFreeStyleProject("test-progressive-dedup");
+        FreeStyleBuild build = jenkins.buildAndAssertSuccess(project);
+        AiAgentRunAction action = AiAgentRunAction.getOrCreate(build);
+        int invocationId = action.markStarted("Claude Code", "", "", "", false, false);
+        File rawLog = action.getRawLogFile(invocationId);
+
+        Files.write(
+                rawLog.toPath(),
+                List.of(
+                        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\","
+                                + "\"delta\":{\"type\":\"text_delta\",\"text\":\"The answer is \"}}}",
+                        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\","
+                                + "\"delta\":{\"type\":\"text_delta\",\"text\":\"42.\"}}}"),
+                StandardCharsets.UTF_8);
+
+        JenkinsRule.WebClient wc = jenkins.createWebClient();
+        wc.getOptions().setThrowExceptionOnFailingStatusCode(false);
+
+        String url1 =
+                build.getUrl()
+                        + "ai-agent/progressiveEvents?invocation="
+                        + invocationId
+                        + "&start=0";
+        JSONObject first =
+                JSONObject.fromObject(
+                        wc.goTo(url1, "application/json").getWebResponse().getContentAsString());
+        assertEquals(2, first.getJSONArray("events").size());
+        long nextStart = first.getLong("nextStart");
+
+        Files.write(
+                rawLog.toPath(),
+                List.of(
+                        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\","
+                                + "\"delta\":{\"type\":\"text_delta\",\"text\":\"The answer is \"}}}",
+                        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\","
+                                + "\"delta\":{\"type\":\"text_delta\",\"text\":\"42.\"}}}",
+                        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,"
+                                + "\"duration_ms\":500,\"result\":\"Summary: The answer is 42.\"}"),
+                StandardCharsets.UTF_8);
+        action.markCompleted(invocationId, 0);
+
+        String url2 =
+                build.getUrl()
+                        + "ai-agent/progressiveEvents?invocation="
+                        + invocationId
+                        + "&start="
+                        + nextStart;
+        JSONObject second =
+                JSONObject.fromObject(
+                        wc.goTo(url2, "application/json").getWebResponse().getContentAsString());
+
+        assertEquals(
+                0,
+                second.getJSONArray("events").size(),
+                "Duplicate result repeating accumulated assistant deltas should be suppressed");
+        assertFalse(second.getBoolean("live"));
+        assertEquals(0, second.getInt("exitCode"));
+        assertFalse(second.optString("completedAt", "").isEmpty());
+    }
+
+    @Test
+    void progressiveEvents_keepsResultDifferentFromAssistantAcrossPolls(JenkinsRule jenkins)
+            throws Exception {
+        FreeStyleProject project =
+                jenkins.createFreeStyleProject("test-progressive-distinct-result");
+        FreeStyleBuild build = jenkins.buildAndAssertSuccess(project);
+        AiAgentRunAction action = AiAgentRunAction.getOrCreate(build);
+        int invocationId = action.markStarted("Claude Code", "", "", "", false, false);
+        File rawLog = action.getRawLogFile(invocationId);
+
+        Files.write(
+                rawLog.toPath(),
+                List.of(
+                        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\","
+                                + "\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking files.\"}}}"),
+                StandardCharsets.UTF_8);
+
+        JenkinsRule.WebClient wc = jenkins.createWebClient();
+        wc.getOptions().setThrowExceptionOnFailingStatusCode(false);
+
+        String url1 =
+                build.getUrl()
+                        + "ai-agent/progressiveEvents?invocation="
+                        + invocationId
+                        + "&start=0";
+        JSONObject first =
+                JSONObject.fromObject(
+                        wc.goTo(url1, "application/json").getWebResponse().getContentAsString());
+        long nextStart = first.getLong("nextStart");
+
+        Files.write(
+                rawLog.toPath(),
+                List.of(
+                        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\","
+                                + "\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking files.\"}}}",
+                        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,"
+                                + "\"duration_ms\":500,\"result\":\"All checks passed.\"}"),
+                StandardCharsets.UTF_8);
+        action.markCompleted(invocationId, 0);
+
+        String url2 =
+                build.getUrl()
+                        + "ai-agent/progressiveEvents?invocation="
+                        + invocationId
+                        + "&start="
+                        + nextStart;
+        JSONObject second =
+                JSONObject.fromObject(
+                        wc.goTo(url2, "application/json").getWebResponse().getContentAsString());
+
+        JSONArray events = second.getJSONArray("events");
+        assertEquals(1, events.size());
+        assertEquals("result", events.getJSONObject(0).getString("category"));
+        assertEquals("All checks passed.", events.getJSONObject(0).getString("content"));
+    }
+
+    @Test
+    void liveBuildPages_exposeCompletionTargetsAndStayCspClean(JenkinsRule jenkins)
+            throws Exception {
+        BlockingBuilder.reset();
+        FreeStyleProject project = jenkins.createFreeStyleProject("test-live-completion-targets");
+        project.getBuildersList().add(new BlockingBuilder());
+
+        QueueTaskFuture<FreeStyleBuild> future = project.scheduleBuild2(0);
+        assertNotNull(future);
+        FreeStyleBuild runningBuild = future.waitForStart();
+        BlockingBuilder.awaitStart();
+
+        try (JenkinsRule.WebClient wc = jenkins.createWebClient()) {
+            wc.getOptions().setJavaScriptEnabled(false);
+            wc.getOptions().setCssEnabled(false);
+
+            HtmlPage summaryPage = wc.goTo(runningBuild.getUrl());
+            assertNotNull(
+                    summaryPage.getFirstByXPath(
+                            "//*[contains(@class, 'ai-agent-summary-exit-badge')]"));
+            assertNotNull(
+                    summaryPage.getFirstByXPath("//*[contains(@class, 'ai-agent-live-badge')]"));
+            assertNotNull(
+                    summaryPage.getFirstByXPath(
+                            "//*[contains(@class, 'ai-agent-completed-badge')]"));
+            assertNotNull(
+                    summaryPage.getFirstByXPath("//*[contains(@class, 'ai-agent-exit-badge')]"));
+
+            HtmlPage conversationPage =
+                    wc.goTo(runningBuild.getUrl() + "ai-agent/conversation?invocation=1");
+            assertNotNull(
+                    conversationPage.getFirstByXPath(
+                            "//*[contains(@class, 'ai-agent-completed-badge')]"));
+            assertNotNull(
+                    conversationPage.getFirstByXPath(
+                            "//*[contains(@class, 'ai-agent-exit-badge')]"));
+        } finally {
+            BlockingBuilder.release();
+        }
+        jenkins.assertBuildStatusSuccess(future.get(120, TimeUnit.SECONDS));
+    }
+
+    private static final class BlockingBuilder extends Builder {
+        private static volatile CountDownLatch startedLatch;
+        private static volatile CountDownLatch finishLatch;
+
+        static void reset() {
+            startedLatch = new CountDownLatch(1);
+            finishLatch = new CountDownLatch(1);
+        }
+
+        static void awaitStart() throws InterruptedException {
+            assertTrue(startedLatch.await(120, TimeUnit.SECONDS));
+        }
+
+        static void release() {
+            CountDownLatch latch = finishLatch;
+            if (latch != null) {
+                latch.countDown();
+            }
+        }
+
+        @Override
+        public boolean perform(AbstractBuild<?, ?> build, Launcher launcher, BuildListener listener)
+                throws InterruptedException, java.io.IOException {
+            AiAgentRunAction action = AiAgentRunAction.getOrCreate(build);
+            action.markStarted("Claude Code", "", "", "", false, false);
+            startedLatch.countDown();
+            assertTrue(finishLatch.await(120, TimeUnit.SECONDS));
+            action.markCompleted(1, 0);
+            return true;
+        }
     }
 
     private String buildCatScript(String fixtureName) throws Exception {
